@@ -42,11 +42,9 @@ func Main() {
 	}
 	ctx := context.Background()
 	srv.startBot(ctx)
-	// The first read happens here rather than on the first page view, so a
-	// broken sheet URL shows in the log at boot.
-	if _, err := srv.sheet.Sessions(ctx); err != nil {
-		log.Printf("sheet: first read: %v", err)
-	}
+	// The first check runs at boot, so a broken sheet URL shows in the log
+	// right away; pages show the kept copy until it lands.
+	go srv.sheet.Run(ctx)
 
 	port := strings.TrimPrefix(os.Getenv("PORT"), ":")
 	if port == "" {

@@ -17,12 +17,15 @@ import (
 
 // The plans live in the coach's Google sheet, which the coach keeps editing,
 // so gym reads it rather than copying it: the tab's CSV export (GYM_SHEET_CSV),
-// at most once a minute. The last good export is kept on disk
-// (GYM_SHEET_CACHE), so a Google outage in the middle of a training shows the
-// plan as it last read rather than nothing.
+// checked in the background every sheetEvery. A check that finds the export
+// byte for byte as it was changes nothing; a different one is parsed and
+// replaces the plan. Pages only read what the last check left, so a page
+// never waits on Google. The last good export is kept on disk
+// (GYM_SHEET_CACHE): it is what a restart shows until its first check, and
+// what a Google outage leaves on screen, with a note.
 
 const (
-	sheetTTL      = time.Minute
+	sheetEvery    = 30 * time.Minute
 	sheetTimeout  = 15 * time.Second
 	sheetMaxBytes = 8 << 20
 )
@@ -31,14 +34,15 @@ type sheetSource struct {
 	url, cachePath string
 	client         *http.Client
 
-	mu      sync.Mutex
-	view    sheetView
-	have    bool
-	checked time.Time
+	mu   sync.Mutex
+	view sheetView
+	have bool
+	last []byte // the export the view was parsed from
+	err  error  // why there is no view yet
 }
 
 // sheetView is what a page draws from: the Sessions, and whether they are the
-// sheet as it is now or a copy from AsOf.
+// sheet as it is now or a copy from AsOf, when it was last read.
 type sheetView struct {
 	Sessions []plan.Session
 	Stale    bool
@@ -46,37 +50,74 @@ type sheetView struct {
 }
 
 func newSheetSource(url, cachePath string) *sheetSource {
-	return &sheetSource{url: url, cachePath: cachePath, client: &http.Client{Timeout: sheetTimeout}}
+	s := &sheetSource{url: url, cachePath: cachePath, client: &http.Client{Timeout: sheetTimeout}}
+	if body, asOf, err := s.readCache(); err == nil {
+		if sessions, err := plan.ParseCSV(bytes.NewReader(body)); err == nil {
+			s.view, s.have, s.last = sheetView{Sessions: sessions, AsOf: asOf}, true, body
+		}
+	}
+	s.err = errors.New("the sheet has not been read yet")
+	return s
 }
 
-func (s *sheetSource) Sessions(ctx context.Context) (sheetView, error) {
+// Sessions is the plan as the last check left it.
+func (s *sheetSource) Sessions(context.Context) (sheetView, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	now := time.Now()
-	if s.have && now.Sub(s.checked) < sheetTTL {
-		return s.view, nil
-	}
-	s.checked = now
-	body, err := s.fetch(ctx)
-	if err == nil {
-		var sessions []plan.Session
-		if sessions, err = plan.ParseCSV(bytes.NewReader(body)); err == nil {
-			s.view, s.have = sheetView{Sessions: sessions, AsOf: now}, true
-			s.keep(body)
-			return s.view, nil
-		}
-	}
-	log.Printf("sheet: %v", err)
 	if !s.have {
-		if cached, asOf, cerr := s.readCache(); cerr == nil {
-			s.view, s.have = sheetView{Sessions: cached, AsOf: asOf}, true
-		}
+		return sheetView{}, s.err
 	}
-	if !s.have {
-		return sheetView{}, err
-	}
-	s.view.Stale = true
 	return s.view, nil
+}
+
+// Run checks the sheet now and then every sheetEvery until ctx ends.
+func (s *sheetSource) Run(ctx context.Context) {
+	t := time.NewTicker(sheetEvery)
+	defer t.Stop()
+	for {
+		if err := s.Check(ctx); err != nil {
+			log.Printf("sheet: %v", err)
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		}
+	}
+}
+
+// Check reads the export once and takes it if it differs from the last one.
+// A failed read keeps the plan it had and marks it stale.
+func (s *sheetSource) Check(ctx context.Context) error {
+	body, err := s.fetch(ctx)
+	var sessions []plan.Session
+	if err == nil && !s.same(body) {
+		sessions, err = plan.ParseCSV(bytes.NewReader(body))
+	}
+	now := time.Now()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	switch {
+	case err != nil:
+		s.view.Stale = true
+		if !s.have {
+			s.err = err
+		}
+		return err
+	case sessions == nil && s.have && bytes.Equal(body, s.last):
+		s.view.Stale, s.view.AsOf = false, now
+		return nil
+	}
+	s.view, s.have, s.last = sheetView{Sessions: sessions, AsOf: now}, true, body
+	s.keep(body)
+	log.Printf("sheet: changed, %d sessions", len(sessions))
+	return nil
+}
+
+func (s *sheetSource) same(body []byte) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.have && bytes.Equal(body, s.last)
 }
 
 func (s *sheetSource) fetch(ctx context.Context) ([]byte, error) {
@@ -107,16 +148,11 @@ func (s *sheetSource) keep(body []byte) {
 	logDropped("sheet: keep copy", os.Rename(tmp, s.cachePath))
 }
 
-func (s *sheetSource) readCache() ([]plan.Session, time.Time, error) {
-	f, err := os.Open(s.cachePath)
+func (s *sheetSource) readCache() ([]byte, time.Time, error) {
+	st, err := os.Stat(s.cachePath)
 	if err != nil {
 		return nil, time.Time{}, err
 	}
-	defer f.Close()
-	st, err := f.Stat()
-	if err != nil {
-		return nil, time.Time{}, err
-	}
-	sessions, err := plan.ParseCSV(f)
-	return sessions, st.ModTime(), err
+	body, err := os.ReadFile(s.cachePath)
+	return body, st.ModTime(), err
 }

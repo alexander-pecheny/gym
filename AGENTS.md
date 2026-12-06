@@ -16,7 +16,9 @@ a way for the coach to enter them here instead of in the Google sheet.
   bot token live only in `/etc/gym.env` on vps-he (and a local `.env`).
 
 - **The data is the coach's Google sheet**, the "ТРЕНИНГ (без тренера)" tab,
-  read as its CSV export (`GYM_SHEET_CSV`) at most once a minute. The last good
+  read as its CSV export (`GYM_SHEET_CSV`), checked in the background every 30
+  minutes and re-parsed only when the export changed; pages never wait on
+  Google. The last good
   export is kept at `GYM_SHEET_CACHE` and shown, with a note, when Google does
   not answer. `domain/plan/sheet.go` is the reader; its rules (header rows,
   Block titles in capitals, supersets marked in the name and paired in order)
