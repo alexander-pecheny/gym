@@ -47,6 +47,22 @@ func ParseCSV(r io.Reader) ([]Session, error) {
 	return Parse(rows), nil
 }
 
+// DropHidden blanks the rows the coach hid inside a Session whose header row
+// is shown, which is how the coach takes an exercise out. A Session hidden
+// whole is only tidied away, and stays. hidden holds 0-based row indexes.
+func DropHidden(rows [][]string, hidden map[int]bool) [][]string {
+	shown := true
+	for i, row := range rows {
+		if isHeader(row) {
+			shown = !hidden[i]
+		}
+		if shown && hidden[i] {
+			rows[i] = nil
+		}
+	}
+	return rows
+}
+
 // Parse turns the sheet's rows into Sessions, in the sheet's order.
 func Parse(rows [][]string) []Session {
 	var p parser

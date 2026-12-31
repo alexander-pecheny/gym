@@ -1,14 +1,20 @@
 package gymserver
 
 import (
+	"archive/zip"
 	"bytes"
 	"context"
+	"encoding/csv"
+	"encoding/xml"
 	"errors"
 	"fmt"
 	"io"
 	"log"
 	"net/http"
+	"net/url"
 	"os"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -23,6 +29,11 @@ import (
 // never waits on Google. The last good export is kept on disk
 // (GYM_SHEET_CACHE): it is what a restart shows until its first check, and
 // what a Google outage leaves on screen, with a note.
+//
+// The CSV export keeps the rows the coach hid, and hiding a row is how the
+// coach drops an exercise. Only the tab's xlsx export says which rows are
+// hidden, so each check reads both and keeps the CSV with those rows taken
+// out (plan.DropHidden).
 
 const (
 	sheetEvery    = 30 * time.Minute
@@ -89,7 +100,7 @@ func (s *sheetSource) Run(ctx context.Context) {
 // Check reads the export once and takes it if it differs from the last one.
 // A failed read keeps the plan it had and marks it stale.
 func (s *sheetSource) Check(ctx context.Context) error {
-	body, err := s.fetch(ctx)
+	body, err := s.read(ctx)
 	var sessions []plan.Session
 	if err == nil && !s.same(body) {
 		sessions, err = plan.ParseCSV(bytes.NewReader(body))
@@ -120,11 +131,88 @@ func (s *sheetSource) same(body []byte) bool {
 	return s.have && bytes.Equal(body, s.last)
 }
 
-func (s *sheetSource) fetch(ctx context.Context) ([]byte, error) {
+// read is the CSV export without the rows the coach hid inside a Session.
+func (s *sheetSource) read(ctx context.Context) ([]byte, error) {
 	if s.url == "" {
 		return nil, errors.New("GYM_SHEET_CSV is not set")
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, s.url, nil)
+	u, err := url.Parse(s.url)
+	if err != nil {
+		return nil, err
+	}
+	q := u.Query()
+	q.Set("format", "xlsx")
+	u.RawQuery = q.Encode()
+	body, err := s.fetch(ctx, s.url)
+	if err != nil {
+		return nil, err
+	}
+	book, err := s.fetch(ctx, u.String())
+	if err != nil {
+		return nil, err
+	}
+	hidden, err := hiddenRows(book)
+	if err != nil {
+		return nil, fmt.Errorf("xlsx export: %w", err)
+	}
+	cr := csv.NewReader(bytes.NewReader(body))
+	cr.FieldsPerRecord = -1
+	rows, err := cr.ReadAll()
+	if err != nil {
+		return nil, err
+	}
+	var out bytes.Buffer
+	cw := csv.NewWriter(&out)
+	if err := cw.WriteAll(plan.DropHidden(rows, hidden)); err != nil {
+		return nil, err
+	}
+	return out.Bytes(), nil
+}
+
+// hiddenRows are the 0-based indexes of the rows hidden in the first
+// worksheet of an xlsx file, which for a one-tab export is the tab.
+func hiddenRows(book []byte) (map[int]bool, error) {
+	zr, err := zip.NewReader(bytes.NewReader(book), int64(len(book)))
+	if err != nil {
+		return nil, err
+	}
+	f, err := zr.Open("xl/worksheets/sheet1.xml")
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	hidden := map[int]bool{}
+	dec := xml.NewDecoder(f)
+	for {
+		tok, err := dec.Token()
+		if err == io.EOF {
+			return hidden, nil
+		}
+		if err != nil {
+			return nil, err
+		}
+		el, ok := tok.(xml.StartElement)
+		if !ok || el.Name.Local != "row" {
+			continue
+		}
+		var r int
+		var h bool
+		for _, a := range el.Attr {
+			switch a.Name.Local {
+			case "r":
+				r, _ = strconv.Atoi(a.Value)
+			case "hidden":
+				h = a.Value == "1" || strings.EqualFold(a.Value, "true")
+			}
+		}
+		if h && r > 0 {
+			hidden[r-1] = true
+		}
+	}
+}
+
+func (s *sheetSource) fetch(ctx context.Context, addr string) ([]byte, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, addr, nil)
 	if err != nil {
 		return nil, err
 	}

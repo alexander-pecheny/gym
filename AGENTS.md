@@ -24,6 +24,11 @@ a way for the coach to enter them here instead of in the Google sheet.
   Block titles in capitals, supersets marked in the name and paired in order)
   are in its comment. `testdata/sample.csv` is a made-up sheet in the tab's
   exact layout; keep it made up.
+- **A hidden row is a dropped exercise.** The coach takes an exercise out by
+  hiding its row, and the CSV export still has it, so each check also reads
+  the tab's xlsx export (same URL, `format=xlsx`) for the hidden rows and
+  blanks them (`plan.DropHidden`). The coach also hides whole old Sessions to
+  tidy the sheet; a Session whose header row is hidden stays on the site.
 - **A Session's id is its position in the sheet.** The coach appends, so `/`
   shows the last one. Inserting a Session in the middle renumbers the rest.
 - **Who may look** is `GYM_ALLOWED_TELEGRAM` (comma separated handles). Login
